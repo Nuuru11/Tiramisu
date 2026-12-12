@@ -252,6 +252,8 @@ typedef void* (*trt_system_load)(const char* module, const char* symbol);
 void trt_set_system_loader(trt_system_load fn);
 // resolve one module!symbol through the module table (the resolver's
 // implementation; exposed for the boot audit)
+// For callers that have already searched the game's own DLLs.
+void* trt_resolve_fallback(const char* module, const char* symbol, u16 ordinal);
 void* trt_resolve_module(void* user, const char* module, const char* symbol,
                          u16 ordinal);
 extern void trt_stub_thunk(void);

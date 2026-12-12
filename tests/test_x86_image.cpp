@@ -23,6 +23,8 @@ void trt_mem_budget_discharge_va(u64) {}
 u32 TRT_STDCALL trt_GetCurrentThreadId(void) { return 1; }
 void trt_eh_retire_resume_records(unsigned) {}
 void trt_bridge_post_quit(int) {}
+void trt_sync_reset_named_objects(void) {}
+void* trt_dynamic_synthesize_api(const char*, const char*, u16) { return nullptr; }
 }
 
 static int fails = 0;
@@ -165,6 +167,11 @@ int main(int argc, char** argv) {
   CHECK(rc == TRT_OK && img != nullptr, "minimal PE32 mapped");
   if (!img) { printf("  result: FAIL\n"); return 1; }
   CHECK(img->is_pe32 == 1, "image flagged PE32");
+  trt_images_register_main(img, "probe.exe");
+  void* hmod = (void*)(uintptr_t)img->guest_base;
+  CHECK(trt_images_handle(img) == hmod && trt_images_by_handle(hmod) == img &&
+            trt_images_name(hmod) && !strcmp(trt_images_name(hmod), "probe.exe"),
+        "PE32 module handle round-trips via the guest address");
   CHECK(img->entry_rva == 0x1000, "entry RVA parsed from PE32 header");
 
     trt_x86_set_resolver(&rs);

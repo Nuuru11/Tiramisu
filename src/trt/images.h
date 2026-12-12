@@ -103,7 +103,7 @@ extern thread_local unsigned g_guest_call_depth;
 int  trt_images_disable_thread_calls(void* handle);
 void trt_images_notify_thread(int reason);
 
-// Drop every registered guest image (between corpus PEs: a stale image from
+// Drop named synchronization handles and every registered guest image (between corpus PEs: a stale image from
 // a previous game directory must never satisfy the next game's imports).
 void trt_images_reset(void);
 

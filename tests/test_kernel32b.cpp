@@ -7,6 +7,7 @@
 // through the VFS; this host verifies every bit and the on-disk bytes.
 #include "../src/trt/trt.h"
 #include "../src/trt/images.h"
+#include "../src/trt/pe_exports.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,11 @@ u32 TRT_STDCALL trt_GetLastError(void);
 u32 TRT_STDCALL trt_FormatMessageW(u32, const void*, u32, u32, u16*, u32, void*);
 u32 TRT_STDCALL trt_FormatMessageA(u32, const void*, u32, u32, char*, u32, void*);
 void* TRT_STDCALL trt_LocalFree(void*);
+u64 TRT_STDCALL trt_CreateMutexA(void*, bool, const char*);
+u64 TRT_STDCALL trt_OpenMutexA(u32, int, const char*);
+u64 TRT_STDCALL trt_CreateEventA(void*, bool, bool, const char*);
+u64 TRT_STDCALL trt_CreateSemaphoreA(void*, u32, u32, const char*);
+int TRT_STDCALL trt_sync_close(u64);
 }
 
 namespace {
@@ -129,6 +135,58 @@ int failures = 0;
     else { printf("  FAIL %s\n", msg); ++failures; }                 \
   } while (0)
 
+// A small in-memory export directory. No guest code is executed.
+void check_forwarders() {
+  u8 bytes[512] = {};
+  trt_image image{};
+  image.base = bytes;
+  image.size_of_image = sizeof(bytes);
+  auto put = [&](size_t offset, u32 value) { memcpy(bytes + offset, &value, 4); };
+  put(0x3c, 0x40);
+  put(0x58, TRT_PE_OPT64_MAGIC);
+  put(0x58 + TRT_PE64_OPT_DIRS_OFF, 256);
+  put(0x58 + TRT_PE64_OPT_DIRS_OFF + 4, 128);
+  put(256 + 16, 1);
+  put(256 + 20, 1);
+  put(256 + 24, 1);
+  put(256 + 28, 300);
+  put(256 + 32, 304);
+  put(256 + 36, 308);
+  put(300, 320);
+  put(304, 360);
+  memcpy(bytes + 360, "Start", 6);
+  struct Fixture {
+    trt_resolver rs;
+    trt_image* image;
+    int calls;
+  } f{{}, &image, 0};
+  f.rs.user = &f;
+  f.rs.resolve = [](void* data, const char* module, const char* name, u16 ord) -> void* {
+    auto* f = static_cast<Fixture*>(data);
+    if (++f->calls > 4) return nullptr;
+    if (!strcmp(module, "SELF"))
+      return trt_pe_find_export(nullptr, &f->rs, f->image, name, ord);
+    if (strcmp(module, "OTHER")) return nullptr;
+    if (name ? !strcmp(name, "Run") : ord == 17) return f;
+    return nullptr;
+  };
+  auto lookup = [&]() {
+    f.calls = 0;
+    return trt_pe_find_export(nullptr, &f.rs, &image, "Start", 0);
+  };
+  memcpy(bytes + 320, "SELF.Start", 11);
+  CHECK(!lookup() && f.calls == 1, "forwarded DLL export cycle stops immediately");
+  memcpy(bytes + 320, "OTHER.#17", 10);
+  CHECK(lookup() == &f, "forwarded ordinal reaches the resolver");
+  memcpy(bytes + 320, "OTHER.Run", 10);
+  CHECK(lookup() == &f, "named forwarder works after failed cycle");
+  put(300, 375);
+  memcpy(bytes + 375, "OTHER.Run", 9);
+  CHECK(!lookup() && !f.calls, "unterminated forwarder rejected at directory end");
+  put(256 + 32, 511);
+  CHECK(!lookup() && !trt_pe_has_export(&image, "Start"), "incomplete export table rejected");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -146,6 +204,49 @@ int main(int argc, char** argv) {
   trt_bridge_boot(&be);
   trt_bridge_register_kernel32();
   trt_bridge_register_nvapi();
+
+  check_forwarders();
+
+  // Simulate an abnormal exit with duplicate references still open.
+  const char* key = "Unity.SingleInstance";
+  u64 old = trt_CreateMutexA(nullptr, true, key);
+  CHECK(old && trt_CreateMutexA(nullptr, false, key) == old && trt_GetLastError() == 183,
+        "mutex: same launch still detects a second instance");
+  u64 event = trt_CreateEventA(nullptr, true, true, "Ready");
+  u64 sem = trt_CreateSemaphoreA(nullptr, 1, 1, "Slots");
+  trt_images_reset();
+  CHECK(!trt_OpenMutexA(0, 0, key) && trt_GetLastError() == 2,
+        "mutex: previous launch is gone");
+  u64 fresh = trt_CreateMutexA(nullptr, true, key);
+  CHECK(fresh && fresh != old && !trt_GetLastError(), "mutex: new launch can own its lock");
+  CHECK(!trt_sync_close(old) && !trt_sync_close(event) && !trt_sync_close(sem) &&
+            trt_OpenMutexA(0, 0, key) == fresh,
+        "stale sync handles cannot close objects in the new launch");
+  trt_sync_close(fresh);
+  trt_sync_close(fresh);
+
+  // A failed protection change releases the mapping. Never cache its descriptor.
+  trt_backend reject = be;
+  reject.protect = [](void*, size_t, unsigned) { return -1; };
+  trt_runtime_init(&reject, "");
+  CHECK(!trt_load_pe(argv[1], "broken.dll", 0) && !trt_images_find("broken.dll") &&
+            trt_images_count() == 0, "failed seal leaves no registered DLL");
+  static const char* loading = argv[1];
+  static int allocations = 0;
+  trt_backend recursive = be;
+  recursive.alloc = [](size_t bytes, u64) -> void* {
+    if (++allocations == 1)
+      trt_load_pe(loading, "BROKEN.DLL", 0);
+    return linux_alloc(bytes, 0);
+  };
+  trt_runtime_init(&recursive, "");
+  trt_image* retry = trt_load_pe(loading, "broken.dll", 0);
+  CHECK(retry && retry->base && allocations == 1 && trt_images_count() == 1 &&
+            trt_load_pe(loading, "broken.dll", 0) == retry,
+        "retry succeeds once, refusing recursive mapping and reusing the sealed DLL");
+  trt_images_reset();
+  trt_unmap(&be, retry);
+  trt_runtime_init(&be, "");
 
   // The Spike Cross calls FormatMessage with ALLOCATE_BUFFER. Only a
   // pointer fits at the supplied address, even when the minimum size is zero.

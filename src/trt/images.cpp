@@ -60,9 +60,15 @@ struct extra_dll_dir {
   bool used;
 };
 extra_dll_dir g_extra_dll_dirs[32] = {};
-char g_load_dir_stack[16][512] = {};
-int g_load_dir_depth = 0;
-int g_load_depth = 0;
+// Nested imports belong to the loading thread, not every guest worker.
+constexpr int kMaxLoadDepth = 32;
+thread_local char g_load_dir_stack[kMaxLoadDepth][512] = {};
+thread_local int g_load_dir_depth = 0;
+thread_local char g_mapping_paths[kMaxLoadDepth][1024] = {};
+thread_local int g_load_depth = 0;
+// Serialize the final capacity check and publication, never import binding
+// or guest callbacks. Registry readers need not wait for backend protection.
+std::mutex g_publish_mu;
 // Load-only mode (corpus dry-run): map + bind + seal guest DLLs but do NOT
 // run their TLS callbacks or DllMain — the corpus test proves the load
 // path, it does not execute game code. Default 1 = full boot semantics.
@@ -90,20 +96,22 @@ bool path_ieq(const char* a, const char* b) {
 
 const char* base_name(const char* path) {
   const char* slash = strrchr(path, '\\');
-  if (!slash) slash = strrchr(path, '/');
+  const char* other = strrchr(path, '/');
+  if (other && (!slash || other > slash)) slash = other;
   return slash ? slash + 1 : path;
 }
 
 u8* read_whole_file(const char* path, size_t* size) {
   FILE* f = fopen(path, "rb");
   if (!f) return nullptr;
-  fseek(f, 0, SEEK_END);
+  if (fseek(f, 0, SEEK_END)) { fclose(f); return nullptr; }
   const long n = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if (n <= 0) { fclose(f); return nullptr; }
+  if (n <= 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return nullptr; }
   u8* buf = (u8*)malloc((size_t)n);
+  if (!buf) { fclose(f); return nullptr; }
   const size_t got = fread(buf, 1, (size_t)n, f);
   fclose(f);
+  if (got != (size_t)n) { free(buf); return nullptr; }
   *size = got;
   return buf;
 }
@@ -159,7 +167,7 @@ bool probe_dll_in_dir(const char* dir, const char* rel_or_name,
 struct LoadDirGuard {
   bool pushed = false;
   explicit LoadDirGuard(const char* host_path) {
-    if (!host_path || g_load_dir_depth >= 16) return;
+    if (!host_path || g_load_dir_depth >= kMaxLoadDepth) return;
     const char* s1 = strrchr(host_path, '/');
     const char* s2 = strrchr(host_path, '\\');
     const char* sep = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
@@ -191,6 +199,7 @@ void trt_runtime_init(const trt_backend* be, const char* search_dir) {
   g_set_dll_dir[0] = 0;
   memset(g_extra_dll_dirs, 0, sizeof(g_extra_dll_dirs));
   g_load_dir_depth = 0;
+  g_load_depth = 0;
   g_rs.user = nullptr;
   g_rs.resolve = &trt_resolve_full;
 }
@@ -260,6 +269,7 @@ trt_resolver* trt_runtime_resolver(void) { return &g_rs; }
 // ---------------------------------------------------------------------------
 
 trt_image* trt_images_find(const char* name) {
+  std::lock_guard<std::mutex> lk(g_img_mu);
   if (!name) return nullptr;
   const char* base = base_name(name);
   for (int i = 0; i < g_image_count; ++i)
@@ -275,13 +285,14 @@ trt_image* trt_images_find(const char* name) {
 }
 
 trt_image* trt_images_by_handle(void* handle) {
+  std::lock_guard<std::mutex> lk(g_img_mu);
   if (!handle) return nullptr;
   // STAGE 7: HMODULE == image base (guest code dereferences handles as a
   // PE header pointer); fall back to the legacy synthetic tag
   const u64 v = (u64)(uintptr_t)handle;
   for (int i = 0; i < g_image_count; ++i)
-    if (g_images[i].img &&
-        (u64)(uintptr_t)g_images[i].img->base == v) return g_images[i].img;
+    if (g_images[i].handle == handle || (g_images[i].img &&
+        (u64)(uintptr_t)g_images[i].img->base == v)) return g_images[i].img;
   if ((v & 0xFFF00000u) != TRT_HANDLE_TAG) return nullptr;
   const int idx = (int)(v & 0xFFFFu);
   if (idx >= g_image_count) return nullptr;
@@ -302,6 +313,7 @@ int trt_fault_is_guest(const void* addr) {
 }
 
 trt_image* trt_images_first(void) {
+  std::lock_guard<std::mutex> lk(g_img_mu);
   // the MAIN image (the exe), not merely the first registered: a DLL can
   // register before the exe while the exe's own imports bind, so slot 0
   // is a DLL for those games. Fall back to slot 0 when no main was
@@ -312,6 +324,7 @@ trt_image* trt_images_first(void) {
 
 void trt_images_register_main(trt_image* img, const char* guest_name) {
   if (!img) return;
+  std::lock_guard<std::mutex> publish(g_publish_mu);
   std::lock_guard<std::mutex> lk(g_img_mu);
   if (g_image_count >= TRT_MAX_GUEST_IMAGES) return;
   const char* base = base_name(guest_name ? guest_name : "main.exe");
@@ -324,7 +337,7 @@ void trt_images_register_main(trt_image* img, const char* guest_name) {
   // STAGE 7: HMODULE == image base on Windows (guest code dereferences it:
   // UnityCrashHandler64's CRT does cmp $0x5a4d,(%rax) on the handle right
   // after GetModuleHandleW — a synthetic tag faults there)
-  g.handle = (void*)(uintptr_t)img->base;
+  g.handle = img->is_pe32 ? (void*)(uintptr_t)img->guest_base : img->base;
   ++g_image_count;
 }
 
@@ -353,18 +366,20 @@ const char* trt_images_nth_path(int idx) {
 }
 
 void* trt_images_handle(trt_image* img) {
+  std::lock_guard<std::mutex> lk(g_img_mu);
   for (int i = 0; i < g_image_count; ++i)
     if (g_images[i].img == img) return g_images[i].handle;
   return nullptr;
 }
 
 const char* trt_images_name(void* handle) {
+  std::lock_guard<std::mutex> lk(g_img_mu);
   if (handle) {
     // STAGE 7: HMODULE == image base; fall back to the legacy tag
     const u64 v = (u64)(uintptr_t)handle;
     for (int i = 0; i < g_image_count; ++i)
-      if (g_images[i].img &&
-          (u64)(uintptr_t)g_images[i].img->base == v) return g_images[i].name;
+      if (g_images[i].handle == handle || (g_images[i].img &&
+          (u64)(uintptr_t)g_images[i].img->base == v)) return g_images[i].name;
     if ((v & 0xFFF00000u) != TRT_HANDLE_TAG) return nullptr;
     const int idx = (int)(v & 0xFFFFu);
     if (idx >= g_image_count) return nullptr;
@@ -456,7 +471,7 @@ static bool is_forced_builtin_module(const char* name) {
 
 // Try to load a DLL the game ships with us (from the game's directory).
 static trt_image* try_load_sibling(const char* module) {
-  if (!g_be || g_load_depth > 32) return nullptr;
+  if (!g_be) return nullptr;
   if (is_forced_builtin_module(module)) return nullptr;
   const char* base = base_name(module);
   char host[1024];
@@ -491,9 +506,8 @@ void* trt_resolve_full(void* user, const char* module, const char* symbol,
   }
 
   // 3. system modules (builtin bridges, api-set contracts, console DLLs)
-  extern void* trt_resolve_module(void* user, const char* module,
-                                  const char* symbol, u16 ordinal);
-  void* fn = trt_resolve_module(nullptr, module, symbol, ordinal);
+  // Avoid loading the same failing dependency twice at every import level.
+  void* fn = trt_resolve_fallback(module, symbol, ordinal);
   if (steam_module) limbus_report::module(steam_client, fn ? "Import resolved by Tiramisu" : "Import unresolved");
   return fn;
 }
@@ -516,16 +530,34 @@ trt_image* trt_load_pe(const char* host_path, const char* guest_name,
   if (!has_dot_in_base(req_base) && !ends_with_dot(req_base)) {
     snprintf(req_with_ext, sizeof(req_with_ext), "%s.dll", req_base);
   }
-  for (int i = 0; i < g_image_count; ++i)
-    if (path_ieq(g_images[i].path, host_path) ||
-        ieq(g_images[i].name, req_base) ||
-        (req_with_ext[0] && ieq(g_images[i].name, req_with_ext))) {
+  auto existing = [&]() -> trt_image* {
+    std::lock_guard<std::mutex> lk(g_img_mu);
+    for (int i = 0; i < g_image_count; ++i)
+      if (path_ieq(g_images[i].path, host_path) ||
+          ieq(g_images[i].name, req_base) ||
+          (req_with_ext[0] && ieq(g_images[i].name, req_with_ext)))
+        return g_images[i].img;
+    return nullptr;
+  };
+  if (auto* loaded = existing()) return loaded;
+  // No usable exports exist until mapping completes. Catch cycles on
+  // both load paths (sibling and native override) before reading the file.
+  if (strlen(host_path) >= sizeof(g_mapping_paths[0])) {
+    trt_core_log("trt: guest DLL path too long");
+    return nullptr;
+  }
+  if (g_load_depth >= kMaxLoadDepth) {
+    trt_core_log("trt: DLL import nesting limit reached");
+    return nullptr;
+  }
+  for (int i = 0; i < g_load_depth; ++i) {
+    if (path_ieq(g_mapping_paths[i], host_path)) {
       char line[320];
-      snprintf(line, sizeof(line), "trt: load_pe %s -> already mapped (slot %d), re-entry guard",
-               g_images[i].name, i);
+      snprintf(line, sizeof(line), "trt: circular DLL import: %s", req_base);
       trt_core_log(line);
-      return g_images[i].img;
+      return nullptr;
     }
+  }
   size_t size = 0;
   u8* file = read_whole_file(host_path, &size);
   if (!file) {
@@ -537,7 +569,7 @@ trt_image* trt_load_pe(const char* host_path, const char* guest_name,
 
   LoadDirGuard load_dir_guard(host_path);
   trt_image* img = nullptr;
-  ++g_load_depth;
+  memcpy(g_mapping_paths[g_load_depth++], host_path, strlen(host_path) + 1);
   const int rc = trt_map_pe(g_be, &g_rs, file, size, &img);
   --g_load_depth;
   free(file);
@@ -550,34 +582,40 @@ trt_image* trt_load_pe(const char* host_path, const char* guest_name,
     return nullptr;
   }
 
-  // register BEFORE the entry runs: the DLL may load another DLL that
-  // imports back into this one
-  const char* base = base_name(guest_name ? guest_name : host_path);
-  int slot = -1;
+  // Seal before publication: a failed protect releases img->base. Never
+  // leave a dangling registry entry, or register unwind data for a DLL
+  // whose slot has already been taken by a concurrent load.
+  const char* base = req_base;
+  int slot;
   {
-    std::lock_guard<std::mutex> lk(g_img_mu);
-    if (g_image_count < TRT_MAX_GUEST_IMAGES) {
-      slot = g_image_count;
-      guest_image& g = g_images[slot];
-      memset(&g, 0, sizeof(g));
-      snprintf(g.name, sizeof(g.name), "%s", base);
-      snprintf(g.path, sizeof(g.path), "%s", host_path);
-      g.img = img;
-      // STAGE 7: HMODULE == image base (see trt_images_register_main).
-      // M7 Phase 1: a 32-bit HMODULE must be a 32-bit-safe value — the guest
-      // VA base, not the 64-bit host pointer (a 32-bit slot cannot hold it).
-      g.handle = img->is_pe32 ? (void*)(uintptr_t)img->guest_base
-                              : (void*)(uintptr_t)img->base;
-      g.is_dll = true;
-      ++g_image_count;
+    std::lock_guard<std::mutex> publish(g_publish_mu);
+    if (auto* loaded = existing()) {
+      trt_unmap(g_be, img);
+      return loaded;
     }
-  }
-
-  if (trt_seal_image(g_be, img) != TRT_OK) {
-    char line[320];
-    snprintf(line, sizeof(line), "trt: seal failed for %s", base);
-    trt_core_log(line);
-    return nullptr;
+    if (trt_images_count() >= TRT_MAX_GUEST_IMAGES) {
+      trt_core_log("trt: guest DLL registry full");
+      trt_unmap(g_be, img);
+      return nullptr;
+    }
+    if (trt_seal_image(g_be, img) != TRT_OK ||
+        (img->is_pe32 && g_run_image_code && trt_unseal_image(g_be, img) != TRT_OK)) {
+      char line[320];
+      snprintf(line, sizeof(line), "trt: memory protection failed for %s", base);
+      trt_core_log(line);
+      trt_unmap(g_be, img);
+      return nullptr;
+    }
+    // Publish before TLS/DllMain so they can import this module.
+    std::lock_guard<std::mutex> lk(g_img_mu);
+    slot = g_image_count++;
+    guest_image& g = g_images[slot];
+    memset(&g, 0, sizeof(g));
+    snprintf(g.name, sizeof(g.name), "%s", base);
+    snprintf(g.path, sizeof(g.path), "%s", host_path);
+    g.img = img;
+    g.handle = img->is_pe32 ? (void*)(uintptr_t)img->guest_base : img->base;
+    g.is_dll = true;
   }
 
   // PE32 code runs through the clean-room x86 interpreter. In load-only mode
@@ -591,9 +629,7 @@ trt_image* trt_load_pe(const char* host_path, const char* guest_name,
   }
   // TLS callbacks, then the entry point (DllMain for a DLL). The legacy 32-bit
   // runner executes a private copy and copies the guest's data writes back
-  // into the image, which is sealed RX at this point: unseal for that window
-  // and re-seal afterwards, so no page is ever writable and executable.
-  if (img->is_pe32 && g_run_image_code) trt_unseal_image(g_be, img);
+  // into the image, so PE32 pages were made RW (non-executable) above.
   if (img->is_pe32 && g_run_image_code) {
     const u32 hinst = img->guest_base;
     for (int i = 0; i < img->tls_callback_count; ++i) {
@@ -716,7 +752,11 @@ void trt_images_notify_thread(int reason) {
 // DllMain (corpus dry-run), 1 (default) = full boot semantics.
 void trt_set_image_code_run(int enable) { g_run_image_code = enable ? 1 : 0; }
 
+void trt_sync_reset_named_objects(void);
+
 void trt_images_reset(void) {
+  trt_sync_reset_named_objects();
+  std::lock_guard<std::mutex> publish(g_publish_mu);
   // M7 Phase 1: the guest-VA reservations belong to the registry's images;
   // a reset orphans those images, so their guest ranges become free again.
   // (The trap registry is NOT reset: trap addresses in already-mapped IATs
@@ -728,6 +768,7 @@ void trt_images_reset(void) {
   g_set_dll_dir[0] = 0;
   memset(g_extra_dll_dirs, 0, sizeof(g_extra_dll_dirs));
   g_load_dir_depth = 0;
+  g_load_depth = 0;
 }
 
 // ---------------------------------------------------------------------------

@@ -193,16 +193,17 @@ void* try_native_override(const char* module, const char* symbol,
 }
 
 // resolve() adapter the loader consumes
-void* resolve_through_table(void* user, const char* module,
-                            const char* symbol, u16 ordinal) {
-  (void)user;
+void* resolve_table(const char* module, const char* symbol, u16 ordinal,
+                    bool try_native) {
   load_shims_if_needed();
 
   // ---- native DLL override -------------------------------------------
   // A game-shipped DLL shadows our builtin bridge for overridable API
   // modules (dxvk's d3d9.dll, cnc-ddraw, dgVoodoo, ...). Proton's
   // WINEDLLOVERRIDES=native equivalent.
-  if (void* fn = try_native_override(module, symbol, ordinal)) return fn;
+  if (try_native) {
+    if (void* fn = try_native_override(module, symbol, ordinal)) return fn;
+  }
 
   // Ordinal-only import (hint/name parse produced no symbol, e.g. OrTMM's
   // COMCTL32 bare hint/ord 380): synthesize the "#<ordinal>" name the
@@ -605,6 +606,15 @@ int trt_module_query_ordinal(const char* module, u16 ordinal) {
 }
 
 void trt_set_system_loader(trt_system_load fn) { g_system_load = fn; }
+
+static void* resolve_through_table(void*, const char* module,
+                                   const char* symbol, u16 ordinal) {
+  return resolve_table(module, symbol, ordinal, true);
+}
+
+void* trt_resolve_fallback(const char* module, const char* symbol, u16 ordinal) {
+  return resolve_table(module, symbol, ordinal, false);
+}
 
 void trt_resolver_default(trt_resolver* out) {
   out->user = nullptr;

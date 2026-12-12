@@ -1312,13 +1312,22 @@ void log_guest_memory(const char* stage) {
 struct guest_run_result {
   const char* stage = "Oyun dosyası açılıyor";
   int map_rc;
+  bool execution_fault;
   char detail[256];
+
+  const char* status() const {
+    return execution_fault ? "GUEST_FAULT" : trt_errstr(map_rc);
+  }
 };
 
 std::jmp_buf g_exit_jmp;
 int g_exit_code = 0;
 u32 g_raise_code = 0;
 DWORD g_guest_tid = 0;
+// A hard stop bypasses stack cleanup. Monitors must never poll a flag
+// on a dead thread's stack or resume when a later launch starts.
+std::atomic<u64> g_monitor_epoch{0};
+extern "C" void trt_set_guest_ptr_bits(int bits);
 unsigned long long g_active_launch_attempt = 0;  // Launcher thread only.
 std::atomic<bool> g_guest_stop_req{false};
 std::atomic<u64> g_guest_stop_since{0};
@@ -1373,16 +1382,23 @@ void force_kill_guest(const char* reason) {
            "host: FORCE-KILL guest thread (%s) — TerminateThread, budget reset",
            reason ? reason : "?");
   longan::log_line(line);
+  ++g_monitor_epoch;
   {
     auto frame_lock = longan::game_frames().lock_for_guest_termination();
     ::TerminateThread(g_guest_thread.native_handle(), 1);
   }
   g_guest_thread.join();
-  longan::webxfer_update_launch_report(g_active_launch_attempt, "Oyun zorla durduruldu", reason);
+  ++g_monitor_epoch;  // Also retire a monitor created during termination.
+  trt_boot_exit_trap = nullptr;
+  trt_boot_raise_trap = nullptr;
+  g_guest_tid = 0;
+  const std::string outcome = "Oyun zorla durduruldu";
+  longan::webxfer_update_launch_report(g_active_launch_attempt, outcome.c_str(), reason);
+  longan::webxfer_set_launch_result(g_running_game_name, outcome);
+  set_guest_status(g_running_game_name + ": " + outcome);
   longan::game_frames().reset(false);
   g_guest_running.store(false);
   longan::webxfer_set_running_game("");
-  g_running_game_name.clear();
   g_guest_stop_req.store(false);
   trt_mem_budget_reset();
   longan::log_line("host: guest force-killed; budget reset, shelf live");
@@ -1586,7 +1602,7 @@ int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
   }
 }
 
-void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
+bool run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   // .216 DIAG (snapshot-only): arm the real-exit INT3 hook before any
   // guest code runs, so a PEB-walked / direct real ExitProcess is caught.
   trt_real_exit_hook_install();
@@ -1606,8 +1622,8 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   // ceiling), the last watchdog lines show the trajectory right up to death
   // (log_line flushes, so they survive). log_guest_memory reports both the
   // platform AppMemoryUsage and the bridge ledger commit.
-  std::atomic<bool> wd_stop{false};
-  std::thread wd_thread([&wd_stop] {
+  const u64 epoch = ++g_monitor_epoch;
+  std::thread wd_thread([epoch] {
     try {
       winrt::init_apartment(winrt::apartment_type::multi_threaded);
     } catch (...) {
@@ -1624,7 +1640,7 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
     // log_guest_memory, ~1s per call).
     auto wd_tick_prev = std::chrono::steady_clock::now();
     int wd_tick_n = 0;
-    while (!wd_stop.load()) {
+    while (g_monitor_epoch.load() == epoch) {
       const auto wd_tick_start = std::chrono::steady_clock::now();
       const long long wd_tick_gap_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1635,6 +1651,7 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       try {
         const auto wd_t0 = std::chrono::steady_clock::now();
         log_guest_memory("watchdog");
+        if (g_monitor_epoch.load() != epoch) break;
         const auto wd_t1 = std::chrono::steady_clock::now();
         // .219 DIAG (snapshot-only): guest-CPU proof -- feed the guest
         // main-thread CPU time + whole-process CPU time into the gap
@@ -1726,11 +1743,11 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   // suspended; if both stop, the process is suspended/dying.
   // This separates watchdog-suspension from process-suspension
   // at death (the .220 blocker question).
-  std::thread hb_thread([&wd_stop] {
+  std::thread hb_thread([epoch] {
     int hb_n = 0;
-    while (!wd_stop.load()) {
+    while (g_monitor_epoch.load() == epoch) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
-      if (wd_stop.load()) break;
+      if (g_monitor_epoch.load() != epoch) break;
       ++hb_n;
       char hl[64];
       snprintf(hl, sizeof(hl), "watchdog: heartbeat #%d", hb_n);
@@ -1738,16 +1755,19 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
     }
   });
   const int trapped = setjmp(g_exit_jmp);
+  bool completed = false;
   if (trapped == 0) {
     u64 rc = 0;
     DWORD ex_code = 0;
     if (call_guest_seh(img, &rc, &ex_code) == 0) {
+      completed = true;
       snprintf(detail, cap, "guest returned %llu", (unsigned long long)rc);
     } else {
       snprintf(detail, cap, "guest unhandled exception 0x%08lx",
                (unsigned long)ex_code);
     }
   } else if (trapped == 1) {
+    completed = true;
     snprintf(detail, cap, "guest ExitProcess(%d)", g_exit_code);
   } else {
     snprintf(detail, cap, "guest raised exception 0x%08x", g_raise_code);
@@ -1755,9 +1775,10 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   trt_boot_exit_trap = nullptr;
   trt_boot_raise_trap = nullptr;
   g_guest_tid = 0;
-  wd_stop.store(true);
+  ++g_monitor_epoch;
   if (wd_thread.joinable()) wd_thread.join();
   if (hb_thread.joinable()) hb_thread.join();
+  return completed;
 }
 
 // Settings the bridge layers read once per launch. Pushed rather than pulled
@@ -1782,7 +1803,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   char line[256];
 
   trt_images_reset();
-  trt_backend be{&uwp_alloc,     &uwp_protect,        &uwp_release,
+  trt_set_guest_ptr_bits(64);  // A prior x86 interpreter run selected 24-byte critical sections.
+  // Runtime callbacks outlive this stack frame.
+  static const trt_backend be{&uwp_alloc,     &uwp_protect,        &uwp_release,
                  &uwp_log,       &uwp_register_unwind, 1 /* VirtualAllocFromApp zero fills */};
   trt_set_vmem_hooks(&uwp_reserve, &uwp_commit, &uwp_decommit);
   trt_bridge_boot(&be);
@@ -2146,6 +2169,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   r.map_rc = trt_seal_image(&be, img);
   if (r.map_rc != TRT_OK) {
     strncpy(r.detail, trt_last_map_error_detail(), sizeof(r.detail) - 1);
+    trt_unmap(&be, img);
     return r;
   }
   trt_images_register_main(img, exe.c_str());
@@ -2159,6 +2183,10 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     stage("32 bit oyun kodu çalıştırılıyor");
     int rc = x86_run_pe32(&xctx, img->base, img->size_of_image,
                           img->guest_base, img->entry_rva, 0x00100000, 0x00100000);
+    if (rc != 0) {
+      r.execution_fault = true;
+      r.stage = "32 bit oyun kodu hata verdi";
+    }
     snprintf(r.detail, sizeof(r.detail), "x86 interpreter returned %d", rc);
     x86_mem_free(&xctx);
     return r;
@@ -2169,7 +2197,10 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
                        (u64)(uintptr_t)img->base, 1, 0, 0);
   }
   stage("Oyun kodu");
-  run_guest_trapped(img, r.detail, sizeof(r.detail));
+  if (!run_guest_trapped(img, r.detail, sizeof(r.detail))) {
+    r.execution_fault = true;
+    r.stage = "Oyun kodu hata verdi";
+  }
   return r;
 }
 
@@ -2819,7 +2850,7 @@ struct tiramisu_host
         break;
       case 2: {
         const auto gr = run_game("selftest", "guest_hello.exe", package_install_path());
-        g_tool_result = L"Self-test: " + u82ws(trt_errstr(gr.map_rc));
+        g_tool_result = L"Self-test: " + u82ws(gr.status());
         break;
       }
       case 3:
@@ -3153,13 +3184,13 @@ struct tiramisu_host
     trt_module_register("tiramisu_host.dll", TRT_ROUTE_BUILTIN,
                         k_host_builtin_fns, 2);
     const auto gr = run_game("selftest", "guest_hello.exe", package_install_path());
-    snprintf(line, sizeof(line), "selftest: rc=%s (%s)", trt_errstr(gr.map_rc),
+    snprintf(line, sizeof(line), "selftest: rc=%s (%s)", gr.status(),
              gr.detail);
     longan::log_line(line);
-    set_guest_status(std::string("selftest ") + trt_errstr(gr.map_rc));
+    set_guest_status(std::string("selftest ") + gr.status());
     setup_steps({L"Storage ready", L"Direct3D 11 ready", L"Gamepads probed",
                  L"Audio ready", url_step, L"Game shelf scanned",
-                 L"Self-test: " + u82ws(trt_errstr(gr.map_rc))},
+                 L"Self-test: " + u82ws(gr.status())},
                 nullptr, true);
     g_setup_done = true;
     sync_settings_rows();
@@ -3310,6 +3341,8 @@ struct tiramisu_host
     auto next_heartbeat = std::chrono::steady_clock::now();
     g_boot_ms = (ULONGLONG)GetTickCount64();
     auto next_queue_tick = std::chrono::steady_clock::now();
+    // Arm cleanup at launch. A fast failure can complete between two frames.
+    bool restore_launcher = false;
     while (!g_shutdown.load()) {
       if (std::chrono::steady_clock::now() >= next_queue_tick) {
         next_queue_tick = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -3355,7 +3388,7 @@ struct tiramisu_host
                     mm_was_a = false, mm_was_b = false, mm_was_x = false,
                     mm_was_y = false, mm_was_dl = false, mm_was_dr = false,
                     mm_was_w = false, mm_was_s = false, mm_was_ak = false,
-                    mm_was_d = false, guest_was_running = false;
+                    mm_was_d = false;
         static int mm_wheel_tick = 0, vm_hold_ticks = 0;
         const u16 b = pad_ok ? xs.Gamepad.wButtons : 0;
 
@@ -3717,17 +3750,7 @@ struct tiramisu_host
         } else {
           vm_hold_ticks = 0;
           longan::webxfer_poll_stop();
-          if (guest_was_running) {
-            trt_input_release_all();
-            trt_input_reset_cursor_mode(false);
-            g_mouse_mode = g_launcher_mouse_before_game;
-            g_auto_pad_mouse.store(false);
-            longan::webxfer_set_running_game("");
-            const std::string gs = get_guest_status();
-            if (!gs.empty() && gs != "idle") longan::ui_toast(u82ws(gs), 3.6f);
-          }
         }
-        guest_was_running = g_guest_running.load();
         const bool want_mm = (b & XINPUT_GAMEPAD_RIGHT_THUMB) ||
                              (!g_guest_running.load() && pad_vm) ||
                              trt_key_down(0x70 /*VK_F1*/);
@@ -4043,6 +4066,19 @@ struct tiramisu_host
 
       // ---- launch handoff (web + pad) ----
       if (!g_guest_running.load()) {
+        if (restore_launcher) {
+          restore_launcher = false;
+          g_running_game_name.clear();
+          g_quick_menu_open = false;
+          longan::ui_set_quick_menu(false);
+          trt_input_release_all();
+          trt_input_reset_cursor_mode(false);
+          g_mouse_mode = g_launcher_mouse_before_game;
+          g_auto_pad_mouse.store(false);
+          longan::webxfer_set_running_game("");
+          const std::string gs = get_guest_status();
+          if (!gs.empty() && gs != "idle") longan::ui_toast(u82ws(gs), 3.6f);
+        }
         // Rescan debounce + scope (item 4): uploads request a rescan per
         // file, and a full rescan re-walks every root + drive on the UI
         // thread — the prime wedge suspect. Pending rescans coalesce and
@@ -4205,6 +4241,7 @@ struct tiramisu_host
                 catch (...) { return -1; }
               });
               longan::webxfer_checkpoint_launch_report();
+              restore_launcher = true;
               g_active_launch_attempt = attempt;
               g_running_game_name = want;
               g_guest_running.store(true);
@@ -4222,17 +4259,16 @@ struct tiramisu_host
                 const auto gr = run_game(want, exe, gdir, img, attempt);
                 log_guest_memory("launch returned");
                 longan::webxfer_update_launch_report(attempt, gr.stage,
-                    gr.detail[0] ? gr.detail : trt_errstr(gr.map_rc));
+                    gr.detail[0] ? gr.detail : gr.status());
                 char line[192];
                 snprintf(line, sizeof(line), "launch %s: rc=%s (%s)",
-                         want.c_str(), trt_errstr(gr.map_rc), gr.detail);
+                         want.c_str(), gr.status(), gr.detail);
                 longan::log_line(line);
-                const std::string outcome = gr.detail[0] ? gr.detail : trt_errstr(gr.map_rc);
+                const std::string outcome = gr.detail[0] ? gr.detail : gr.status();
                 longan::webxfer_set_launch_result(want, outcome);
                 set_guest_status(want + ": " + outcome);
                 if (stack_charged)
                   trt_mem_budget_discharge_va(1024ull * 1024ull);
-                g_running_game_name.clear();
                 longan::game_frames().reset(false);
                 g_guest_running.store(false);
               });

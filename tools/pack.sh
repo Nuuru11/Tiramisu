@@ -67,31 +67,23 @@ find "$out/layout/Assets" -type f ! -name 'StoreLogo.png' \
 find "$out/layout/Assets" -type d -empty -delete
 
 # ---- test cert (never committed; subject == Publisher) ----------------------
-# Compare the cert subject to the manifest Publisher. OpenSSL prints the RDNs
-# in the reverse of the /C=.../CN=... input order; normalize S/ST and spaces.
+# Compare RFC2253 output to the manifest, not OpenSSL's /CN=... request
+# syntax. Reuse the signing identity across updates, even in a fresh output
+# directory containing only the previous PFX. Never delete an existing key.
+publisher="$(python3 -c 'import sys, xml.etree.ElementTree as ET
+print(ET.parse(sys.argv[1]).find("{*}Identity").attrib["Publisher"])' "$out/layout/AppxManifest.xml")"
 cert_normalize() {
-  local s="$1"
-  s="${s#subject=}"
+  local s="${1#subject=}"
   s="${s//ST=/S=}"
-  s="${s// /}"
-  printf '%s' "$s"
-}
-cert_matches() {
-  local prefix="$1" want
-  want="$(cert_normalize "$2")"
-  [[ -f "$prefix.pem" ]] || return 1
-  local got
-  got="$(openssl x509 -in "$prefix.pem" -noout -subject -nameopt RFC2253 2>/dev/null)"
-  got="$(cert_normalize "$got")"
-  [[ "$got" == "$want" ]]
+  printf '%s' "${s// /}"
 }
 
-if ! cert_matches "$cert_prefix" "$cert_subj"; then
-  if [[ -f "$cert_prefix.pfx" ]]; then
-    echo "note: regenerating $cert_label cert (subject changed or missing)"
-    rm -f "$cert_prefix.pfx" "$cert_prefix.cer" "$cert_prefix.key" \
-          "$cert_prefix.pem" "$cert_prefix-ca.pem"
+if [[ ! -f "$cert_prefix.pfx" ]]; then
+  if [[ -f "$cert_prefix.key" || -f "$cert_prefix.pem" || -f "$cert_prefix.cer" ]]; then
+    echo "ERROR: missing signing PFX for $cert_label; restore it or use a fresh output directory" >&2
+    exit 3
   fi
+  umask 077
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$cert_prefix.key" -out "$cert_prefix.pem" -days 825 \
     -subj "$cert_subj" \
@@ -100,9 +92,15 @@ if ! cert_matches "$cert_prefix" "$cert_subj"; then
     -addext "extendedKeyUsage=codeSigning,1.3.6.1.5.5.7.3.3" 2>/dev/null
   openssl pkcs12 -export -out "$cert_prefix.pfx" -inkey "$cert_prefix.key" \
     -in "$cert_prefix.pem" -passout pass:tiramisu
-  openssl x509 -in "$cert_prefix.pem" -outform DER -out "$cert_prefix.cer"
 fi
-[[ -f "$cert_prefix.cer" ]] || { echo "ERROR: $cert_prefix.cer missing" >&2; exit 3; }
+leaf="$(openssl pkcs12 -in "$cert_prefix.pfx" -passin pass:tiramisu -clcerts -nokeys)"
+subject="$(openssl x509 -noout -subject -nameopt RFC2253 <<<"$leaf")"
+if [[ "$(cert_normalize "$subject")" != "$(cert_normalize "$publisher")" ]] ||
+   ! openssl x509 -noout -checkend 0 <<<"$leaf" >/dev/null; then
+  echo "ERROR: signing certificate expired or publisher mismatch for $cert_label" >&2
+  exit 3
+fi
+openssl x509 -outform DER -out "$cert_prefix.cer" <<<"$leaf"
 
 # ---- pack + sign -------------------------------------------------------------
 rm -f "$out/$pkg_name-unsigned.msix" "$out/$pkg_name.msix"
