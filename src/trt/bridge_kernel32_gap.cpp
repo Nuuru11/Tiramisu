@@ -74,6 +74,8 @@ extern "C" void* TRT_STDCALL trt_FindFirstFileExW(const u16* pattern, u32 level,
 extern "C" int TRT_STDCALL trt_GetFileAttributesExW(const u16* name, u32 level,
                                                     void* info);
 
+extern "C" void* TRT_STDCALL trt_LocalAlloc(u32 flags, u64 bytes);
+
 namespace {
 
 // ---- uncapped, thread-safe environment store backing SetEnvironmentVariable*
@@ -273,6 +275,33 @@ bool valid_cp(u32 cp) {
          cp == 20127 /*US-ASCII*/ || cp == 2019;
 }
 
+// System messages currently use the numeric fallback in both encodings.
+// With ALLOCATE_BUFFER, output is a pointer slot and size is a minimum.
+template<class Char>
+u32 format_system_message(u32 flags, u32 id, Char* output, u32 size) {
+  if (!output || !(flags & 0x1000u) || (flags & 0x400u)) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  char text[32];
+  const u32 length = (u32)snprintf(text, sizeof(text), "error %lu", (unsigned long)id);
+  Char* buffer = output;
+  if (flags & 0x100u) {
+    const u32 capacity = size > length ? size : length + 1;
+    buffer = static_cast<Char*>(trt_LocalAlloc(0, (u64)capacity * sizeof(Char)));
+    if (!buffer) {
+      trt_SetLastError(8);  // ERROR_NOT_ENOUGH_MEMORY
+      return 0;
+    }
+    memcpy(output, &buffer, sizeof(buffer));
+  } else if (size <= length) {
+    trt_SetLastError(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  for (u32 i = 0; i <= length; ++i) buffer[i] = (Char)text[i];
+  return length;
+}
+
 }  // namespace
 
 extern "C" {
@@ -312,25 +341,14 @@ int TRT_STDCALL trt_MulDiv(int a, int b, int c) {
 }
 
 // ---- diagnostics formatting -------------------------------------------------
-u32 TRT_STDCALL trt_FormatMessageW(u32 flags, const void* src, u32 msgid,
-                                   u32 langid, u16* buf, u32 size, void* args) {
-  (void)langid; (void)args;
-  // FORMAT_MESSAGE_FROM_SYSTEM (0x1000): a numeric error code only — the
-  // honest answer is the code itself; full message tables are a named gap.
-  if (flags & 0x1000) {
-    char narrow[96];
-    snprintf(narrow, sizeof(narrow), "error %lu", (unsigned long)msgid);
-    u32 n = 0;
-    for (; narrow[n] && n < size - 1; ++n) buf[n] = (u16)(u8)narrow[n];
-    buf[n] = 0;
-    return n;
-  }
-  char line[128];
-  snprintf(line, sizeof(line),
-           "kernel32: FormatMessageW flags=0x%lx unsupported (only "
-           "FROM_SYSTEM) -> 0", (unsigned long)flags);
-  LOG(line);
-  return 0;
+u32 TRT_STDCALL trt_FormatMessageW(u32 flags, const void*, u32 msgid,
+                                   u32, u16* buf, u32 size, void*) {
+  return format_system_message(flags, msgid, buf, size);
+}
+
+u32 TRT_STDCALL trt_FormatMessageA(u32 flags, const void*, u32 msgid,
+                                   u32, char* buf, u32 size, void*) {
+  return format_system_message(flags, msgid, buf, size);
 }
 
 // ---- loader search path ------------------------------------------------------

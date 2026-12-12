@@ -508,6 +508,19 @@ int main() {
             return x86_dispatch_import(&ctx, -1, mod, sym, &nargs, &cdecl_call);
         };
 
+        const uint32_t message_slot = 0x0010E100;
+        x86_mem_write32(&ctx, message_slot + 4, 0x12345678);
+        x86_mem_write32(&ctx, 0x0010E000 + 20, message_slot);
+        x86_mem_write32(&ctx, 0x0010E000 + 24, 0);
+        x86_mem_write32(&ctx, 0x0010E000 + 28, 0);
+        const uint32_t length = call1("kernel32", "FormatMessageW", 0x1300, 0, 126, 0);
+        const uint32_t message = x86_mem_read32(&ctx, message_slot);
+        CHECK(length == 9 && x86_guest_blocksize(&ctx, message) >= 20 &&
+                  x86_mem_read32(&ctx, message_slot + 4) == 0x12345678 &&
+                  x86_mem_read16(&ctx, message) == 'e' && x86_mem_read16(&ctx, message + 18) == 0,
+              "FormatMessageW writes a four-byte pointer into the guest arena");
+        call1("kernel32", "LocalFree", message, 0, 0, 0);
+
         uint32_t hb = call1("kernel32", "HeapAlloc", 1u /*heap*/, 0x8u /*ZERO*/, 32u, 0u);
         CHECK(nargs == 3, "HeapAlloc takes 3 args");
         CHECK(hb >= st.arena_base && hb < st.arena_end,

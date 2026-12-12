@@ -31,6 +31,9 @@ int TRT_STDCALL trt_CommitTransaction(void* handle);
 int TRT_STDCALL trt_RollbackTransaction(void* handle);
 int TRT_STDCALL trt_GetTransactionId(void* handle, void* guid_out);
 u32 TRT_STDCALL trt_GetLastError(void);
+u32 TRT_STDCALL trt_FormatMessageW(u32, const void*, u32, u32, u16*, u32, void*);
+u32 TRT_STDCALL trt_FormatMessageA(u32, const void*, u32, u32, char*, u32, void*);
+void* TRT_STDCALL trt_LocalFree(void*);
 }
 
 namespace {
@@ -143,6 +146,30 @@ int main(int argc, char** argv) {
   trt_bridge_boot(&be);
   trt_bridge_register_kernel32();
   trt_bridge_register_nvapi();
+
+  // The Spike Cross calls FormatMessage with ALLOCATE_BUFFER. Only a
+  // pointer fits at the supplied address, even when the minimum size is zero.
+  struct {
+    u16* message;
+    u16 guard[32];
+  } wide{};
+  wide.guard[0] = 0xbabe;
+  u32 length = trt_FormatMessageW(0x1300, nullptr, 126, 0,
+                                  reinterpret_cast<u16*>(&wide.message), 0, nullptr);
+  CHECK(wide.guard[0] == 0xbabe && length == 9 && wide.message &&
+            !memcmp(wide.message, u"error 126", sizeof(u"error 126")) &&
+            !trt_LocalFree(wide.message), "FormatMessageW returns a LocalFree-compatible pointer");
+  char* narrow = nullptr;
+  length = trt_FormatMessageA(0x1300, nullptr, 126, 0,
+                              reinterpret_cast<char*>(&narrow), 64, nullptr);
+  CHECK(length == 9 && narrow && !strcmp(narrow, "error 126") && !trt_LocalFree(narrow),
+        "FormatMessageA allocates the requested buffer");
+  u16 small[4] = {};
+  CHECK(!trt_FormatMessageW(0x1000, nullptr, 126, 0, small, 4, nullptr) &&
+            trt_GetLastError() == 122, "FormatMessageW rejects insufficient capacity");
+  char exact[10];
+  CHECK(trt_FormatMessageA(0x1000, nullptr, 126, 0, exact, sizeof(exact), nullptr) == 9 &&
+            !strcmp(exact, "error 126"), "FormatMessageA accepts an exact fit");
 
   printf("tiramisu kernel32b (jobs/console/toolhelp/mitigation + GPU stubs) "
          "test\n");

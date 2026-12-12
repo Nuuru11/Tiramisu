@@ -83,6 +83,7 @@ extern "C" int __stdcall TerminateThread(void* hThread,
                                          unsigned long dwExitCode);
 
 #include <algorithm>
+#include <typeinfo>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -101,6 +102,9 @@ extern "C" int __stdcall TerminateThread(void* hThread,
 #pragma comment(lib, "xinput.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
+
+// Exported by the static x64 VCRuntime linked into the UWP host (/MT).
+extern "C" void __cdecl __std_type_info_destroy_list(__type_info_node* root);
 
 using namespace winrt;
 using namespace winrt::Windows::ApplicationModel::Core;
@@ -536,6 +540,21 @@ void* system_bind(const char* module, const char* symbol) {
       sym = (LPCSTR)(uintptr_t)ord;
     }
   }
+  // The cache allocator and destructor must come from the same CRT.
+  // Skip a partial export pair and let the loader try the app alias.
+  if ((_wcsicmp(wmod, L"vcruntime140.dll") == 0 ||
+       _wcsicmp(wmod, L"vcruntime140_app.dll") == 0) &&
+      (strcmp(symbol, "__std_type_info_name") == 0 ||
+       strcmp(symbol, "__std_type_info_destroy_list") == 0)) {
+    if (h && GetProcAddress(h, "__std_type_info_name") &&
+        GetProcAddress(h, "__std_type_info_destroy_list"))
+      return reinterpret_cast<void*>(GetProcAddress(h, sym));
+    if (_wcsicmp(wmod, L"vcruntime140.dll") == 0) return nullptr;
+    if (strcmp(symbol, "__std_type_info_name") == 0)
+      return reinterpret_cast<void*>(&__std_type_info_name);
+    longan::log_line("system: __std_type_info_destroy_list -> static VCRuntime");
+    return reinterpret_cast<void*>(&__std_type_info_destroy_list);
+  }
   if (h) {
     if (auto proc = GetProcAddress(h, sym)) return reinterpret_cast<void*>(proc);
   }
@@ -546,9 +565,13 @@ void* system_bind(const char* module, const char* symbol) {
   }
   // Aliases are tried after the desktop name. Preserve the native
   // implementation when either DLL exports the symbol.
-  if (_wcsicmp(wmod, L"vcruntime140_app.dll") == 0 &&
-      strcmp(symbol, "wcsstr") == 0) {
-    return reinterpret_cast<void*>(&trt_crt_wcsstr);
+  if (_wcsicmp(wmod, L"vcruntime140_app.dll") == 0) {
+    if (strcmp(symbol, "wcsstr") == 0)
+      return reinterpret_cast<void*>(&trt_crt_wcsstr);
+    if (strcmp(symbol, "__std_type_info_compare") == 0)
+      return reinterpret_cast<void*>(&__std_type_info_compare);
+    if (strcmp(symbol, "__std_type_info_hash") == 0)
+      return reinterpret_cast<void*>(&__std_type_info_hash);
   }
   if (_wcsicmp(wmod, L"msvcp140_app.dll") == 0 &&
       strcmp(symbol, "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ") == 0) {

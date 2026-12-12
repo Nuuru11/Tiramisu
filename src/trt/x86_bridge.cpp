@@ -22,6 +22,8 @@
 #define strncasecmp _strnicmp
 #endif
 
+extern "C" u32 TRT_STDCALL trt_FormatMessageA(u32, const void*, u32, u32, char*, u32, void*);
+
 // Forward declaration (defined in bridge_kernel32.cpp): used by the
 // TRT_X86_TRACE debug line in x86_call_fn below.
 
@@ -1169,6 +1171,37 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         if (wide) x86_mem_write16(ctx, args[1] + n * 2, 0);
         else x86_mem_write8(ctx, args[1] + n, 0);
         *out = n;
+        return 1;
+    }
+
+    if (sym_eq(symbol, "FormatMessageA") || sym_eq(symbol, "FormatMessageW")) {
+        // Never pass a 4-byte guest pointer slot to the 64-bit allocator.
+        const uint32_t width = sym_eq(symbol, "FormatMessageW") ? 2 : 1;
+        char text[32];
+        const uint32_t length = trt_FormatMessageA(args[0] & ~0x100u, nullptr, args[2],
+                                                   args[3], text, sizeof(text), nullptr);
+        uint32_t dest = args[4];
+        *out = 0;
+        if (!length || !dest) {
+            ctx->last_error = 87;
+            return 1;
+        }
+        if (args[0] & 0x100u) {
+            const uint32_t capacity = args[5] > length ? args[5] : length + 1;
+            if (capacity > UINT32_MAX / width || !(dest = x86_guest_alloc(ctx, capacity * width, 0))) {
+                ctx->last_error = 8;
+                return 1;
+            }
+            x86_mem_write32(ctx, args[4], dest);
+        } else if (args[5] <= length) {
+            ctx->last_error = 122;
+            return 1;
+        }
+        for (uint32_t i = 0; i <= length; ++i) {
+            if (width == 2) x86_mem_write16(ctx, dest + i * 2, text[i]);
+            else x86_mem_write8(ctx, dest + i, text[i]);
+        }
+        *out = length;
         return 1;
     }
 

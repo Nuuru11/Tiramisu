@@ -8058,8 +8058,8 @@ int TRT_STDCALL trt_WideCharToMultiByte(u32 codepage, u32 flags,
                                           const u16* src, int srclen,
                                           char* dst, int dstlen,
                                           const char* def, void* used);
-u32 TRT_STDCALL trt_FormatMessageW(u32 flags, const void* src, u32 msgid,
-                                   u32 langid, u16* buf, u32 size,
+u32 TRT_STDCALL trt_FormatMessageA(u32 flags, const void* src, u32 msgid,
+                                   u32 langid, char* buf, u32 size,
                                    void* args);
 
 namespace {
@@ -8521,28 +8521,6 @@ int TRT_STDCALL trt_FreeEnvironmentStringsA(const char* block) {
     }
   }
   return 1;
-}
-
-u32 TRT_STDCALL trt_FormatMessageA(u32 flags, const void* src, u32 msgid,
-                                   u32 langid, char* buf, u32 size,
-                                   void* args) {
-  if ((flags & 0x100u) || !buf || size == 0) {
-    char line[128];
-    snprintf(line, sizeof(line),
-             "kernel32: FormatMessageA flags=0x%lx unsupported -> 0",
-             (unsigned long)flags);
-    trt_core_log(line);
-    err_ref_for_current_thread() = 87;
-    return 0;
-  }
-  u16 wbuf[256];
-  const u32 wn = trt_FormatMessageW(flags, src, msgid, langid, wbuf, 256, args);
-  if (wn == 0) return 0;
-  int n = trt_WideCharToMultiByte(65001, 0, wbuf, (int)wn, buf, (int)size - 1,
-                                  nullptr, nullptr);
-  if (n < 0) n = 0;
-  buf[n] = 0;
-  return (u32)n;
 }
 
 int TRT_STDCALL trt_CompareStringOrdinal(const u16* s1, int c1,
